@@ -1,0 +1,1033 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Daily 7AM UTC Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.travefy-internal.com/v1/subscriptions?status=active",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "fetch-subscriptions",
+      "name": "Fetch Active Subscriptions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "loop-subscriptions",
+      "name": "Loop Over Subscriptions",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.travefy-internal.com/v1/activity?contact_id={{ $json.contact_id }}&lookback_days=30",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "fetch-activity",
+      "name": "Fetch Product Activity",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.hubapi.com/crm/v3/objects/tickets/search",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"associations.contact\",\n          \"operator\": \"EQ\",\n          \"value\": \"{{ $node['Fetch Product Activity'].json.contact_id }}\"\n        }\n      ]\n    }\n  ],\n  \"properties\": [\"hs_ticket_priority\", \"hs_ticket_category\", \"hs_pipeline_stage\"]\n}",
+        "options": {}
+      },
+      "id": "fetch-tickets",
+      "name": "Fetch Support Tickets",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Gather data from previous nodes\nconst sub = $node['Loop Over Subscriptions'].json;\nconst activity = $node['Fetch Product Activity'].json;\nconst ticketResults = $node['Fetch Support Tickets'].json.results || [];\n\nconst contact_id = sub.contact_id;\nconst subscription_id = sub.subscription_id;\nconst plan_tier = sub.plan_tier;\nconst renewal_date = sub.renewal_date;\nconst mrr = sub.mrr;\nconst subscription_start_date = sub.subscription_start_date;\nconst contact_name = sub.contact_name || 'Unknown';\nconst hubspot_contact_id = sub.hubspot_contact_id || '';\n\nconst last_login_date = activity.last_login_date;\nconst itineraries_created_30d = activity.itineraries_created_30d || 0;\nconst client_shares_30d = activity.client_shares_30d || 0;\nconst booking_links_created_30d = activity.booking_links_created_30d || 0;\nconst support_tickets_open = activity.support_tickets_open || 0;\nconst last_itinerary_date = activity.last_itinerary_date;\n\n// Count tickets\nconst open_ticket_count = ticketResults.length;\nconst high_priority_ticket_count = ticketResults.filter(\n  t => t.properties && t.properties.hs_ticket_priority === 'HIGH'\n).length;\n\n// Calculate date diffs\nconst now = Date.now();\nconst daysSinceLogin = last_login_date ? (now - new Date(last_login_date).getTime()) / (1000*60*60*24) : 999;\nconst daysSinceItinerary = last_itinerary_date ? (now - new Date(last_itinerary_date).getTime()) / (1000*60*60*24) : 999;\nconst daysUntilRenewal = renewal_date ? (new Date(renewal_date).getTime() - now) / (1000*60*60*24) : 0;\n\nlet score = 100;\n\n// Login recency (weight: 25)\nif (daysSinceLogin > 30) score -= 25;\nelse if (daysSinceLogin > 14) score -= 12;\nelse if (daysSinceLogin > 7) score -= 5;\n\n// Itinerary volume (weight: 25)\nif (itineraries_created_30d === 0) score -= 25;\nelse if (itineraries_created_30d < 3) score -= 10;\n\n// Client sharing activity (weight: 20)\nif (client_shares_30d === 0) score -= 20;\nelse if (client_shares_30d < 2) score -= 8;\n\n// Support ticket burden (weight: 15)\nscore -= (open_ticket_count * 5);\nscore -= (high_priority_ticket_count * 10);\n\n// Recency of last itinerary (weight: 15)\nif (daysSinceItinerary > 21) score -= 15;\nelse if (daysSinceItinerary > 10) score -= 7;\n\nscore = Math.max(0, Math.min(100, score));\n\n// Assign risk tier\nlet risk_tier;\nif (score >= 70) risk_tier = 'healthy';\nelse if (score >= 45) risk_tier = 'at_risk';\nelse risk_tier = 'critical';\n\nreturn [{\n  json: {\n    contact_id,\n    subscription_id,\n    plan_tier,\n    renewal_date,\n    mrr,\n    subscription_start_date,\n    contact_name,\n    hubspot_contact_id,\n    last_login_date,\n    itineraries_created_30d,\n    client_shares_30d,\n    booking_links_created_30d,\n    last_itinerary_date,\n    open_ticket_count,\n    high_priority_ticket_count,\n    health_score: score,\n    risk_tier,\n    days_until_renewal: Math.round(daysUntilRenewal),\n    days_since_login: Math.round(daysSinceLogin),\n    days_since_itinerary: Math.round(daysSinceItinerary)\n  }\n}];"
+      },
+      "id": "calc-health-score",
+      "name": "Calculate Health Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/health_scores/{{ $json.hubspot_contact_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"health_score\": \"{{ $json.health_score }}\",\n    \"risk_tier\": \"{{ $json.risk_tier }}\",\n    \"last_calculated_date\": \"{{ $now.toISO() }}\",\n    \"days_until_renewal\": \"{{ $json.days_until_renewal }}\",\n    \"itineraries_30d\": \"{{ $json.itineraries_created_30d }}\",\n    \"client_shares_30d\": \"{{ $json.client_shares_30d }}\",\n    \"days_since_login\": \"{{ $json.days_since_login }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "upsert-hubspot-health",
+      "name": "Upsert Health Score to HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.risk_tier }}",
+                    "rightValue": "healthy",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.risk_tier }}",
+                    "rightValue": "at_risk",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.risk_tier }}",
+                    "rightValue": "critical",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "risk-router",
+      "name": "Route by Risk Tier",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1680,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "healthy-noop",
+      "name": "Healthy - No Action",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1920,
+        -208
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $json.hubspot_contact_id }}?properties=cs_intervention_active",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "check-suppression",
+      "name": "Check Suppression Flag",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.properties.cs_intervention_active }}",
+              "rightValue": "true",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "suppression-check",
+      "name": "Already Under Intervention?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2160,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "already-active-stop",
+      "name": "Already Active - Stop",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2400,
+        -96
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tasks",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"hs_task_subject\": \"At-Risk Advisor Check-In: {{ $node['Route by Risk Tier'].json.contact_name }} — Score {{ $node['Route by Risk Tier'].json.health_score }}\",\n    \"hs_task_body\": \"This travel advisor has dropped to at-risk status. Last login: {{ $node['Route by Risk Tier'].json.days_since_login }} days ago. Itineraries created (30d): {{ $node['Route by Risk Tier'].json.itineraries_created_30d }}. Client shares (30d): {{ $node['Route by Risk Tier'].json.client_shares_30d }}. Renewal in {{ $node['Route by Risk Tier'].json.days_until_renewal }} days. Suggested action: personal outreach focused on itinerary productivity tips.\",\n    \"hs_task_priority\": \"MEDIUM\",\n    \"hs_task_type\": \"CALL\",\n    \"hs_timestamp\": \"{{ $now.plus({days: 1}).toISO() }}\"\n  },\n  \"associations\": [{ \"to\": { \"id\": \"{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}\" }, \"types\": [{ \"associationCategory\": \"HUBSPOT_DEFINED\", \"associationTypeId\": 204 }] }]\n}",
+        "options": {}
+      },
+      "id": "create-atrisk-task",
+      "name": "Create At-Risk HubSpot Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2400,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/automation/v4/sequences/enrollments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"contactId\": \"{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}\",\n  \"sequenceId\": \"{{ $env.AT_RISK_SEQUENCE_ID }}\",\n  \"startingStepOrder\": 0\n}",
+        "options": {}
+      },
+      "id": "enroll-atrisk-sequence",
+      "name": "Enroll At-Risk Email Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"cs_intervention_active\": \"true\",\n    \"intervention_start_date\": \"{{ $now.toFormat('yyyy-MM-dd') }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "set-suppression-flag",
+      "name": "Set Suppression Flag",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2880,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "unit": "days"
+      },
+      "id": "wait-5-days",
+      "name": "Wait 5 Days",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3120,
+        112
+      ],
+      "webhookId": "9504efef-ad37-4f76-be6c-7e98bdc3d2ae"
+    },
+    {
+      "parameters": {
+        "url": "=https://api.travefy-internal.com/v1/activity?contact_id={{ $node['Route by Risk Tier'].json.contact_id }}&lookback_days=5",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "recheck-engagement",
+      "name": "Re-check Engagement",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3360,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.itineraries_created_30d }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "or"
+        },
+        "options": {}
+      },
+      "id": "reengagement-check",
+      "name": "Re-engaged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3600,
+        112
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"cs_intervention_active\": \"false\"\n  }\n}",
+        "options": {}
+      },
+      "id": "clear-suppression",
+      "name": "Clear Suppression - Recovering",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3840,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/health_scores/{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"risk_tier\": \"recovering\"\n  }\n}",
+        "options": {}
+      },
+      "id": "update-recovering",
+      "name": "Update Risk Tier Recovering",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4080,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "text": "=🚨 *Critical Churn Risk: {{ $json.contact_name }}*\n- Health Score: {{ $json.health_score }}/100\n- Plan: {{ $json.plan_tier }} | MRR: ${{ $json.mrr }}\n- Renewal: {{ $json.days_until_renewal }} days away\n- Last Login: {{ $json.days_since_login }} days ago\n- Itineraries (30d): {{ $json.itineraries_created_30d }}\n- HubSpot Record: https://app.hubspot.com/contacts/{{ $env.HUBSPOT_PORTAL_ID }}/contact/{{ $json.hubspot_contact_id }}\n*Recommended Action: Direct phone outreach within 24 hours.*",
+        "otherOptions": {}
+      },
+      "id": "slack-critical-alert",
+      "name": "Slack Critical Churn Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1920,
+        304
+      ],
+      "webhookId": "f7c87954-879d-4669-95b6-9e5b373aab51"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tasks",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"hs_task_subject\": \"URGENT — Critical Churn Risk: {{ $json.contact_name }} — Renewal in {{ $json.days_until_renewal }} days\",\n    \"hs_task_body\": \"CRITICAL churn risk detected. Health Score: {{ $json.health_score }}/100. Plan: {{ $json.plan_tier }}. MRR: ${{ $json.mrr }}. Last login: {{ $json.days_since_login }} days ago. Itineraries (30d): {{ $json.itineraries_created_30d }}. Client shares (30d): {{ $json.client_shares_30d }}. Immediate phone outreach required.\",\n    \"hs_task_priority\": \"HIGH\",\n    \"hs_task_type\": \"CALL\",\n    \"hs_timestamp\": \"{{ $now.plus({days: 1}).toISO() }}\"\n  },\n  \"associations\": [{ \"to\": { \"id\": \"{{ $json.hubspot_contact_id }}\" }, \"types\": [{ \"associationCategory\": \"HUBSPOT_DEFINED\", \"associationTypeId\": 204 }] }]\n}",
+        "options": {}
+      },
+      "id": "create-critical-task",
+      "name": "Create Critical HubSpot Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2160,
+        304
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"dealname\": \"Retention — {{ $json.contact_name }} — {{ $json.renewal_date }}\",\n    \"pipeline\": \"{{ $env.RETENTION_PIPELINE_ID }}\",\n    \"dealstage\": \"{{ $env.RETENTION_STAGE_IDENTIFIED }}\",\n    \"amount\": \"{{ $json.mrr * 12 }}\",\n    \"closedate\": \"{{ $json.renewal_date }}\",\n    \"deal_type\": \"RENEWAL\",\n    \"churn_risk_score\": \"{{ $json.health_score }}\"\n  },\n  \"associations\": [{ \"to\": { \"id\": \"{{ $json.hubspot_contact_id }}\" }, \"types\": [{ \"associationCategory\": \"HUBSPOT_DEFINED\", \"associationTypeId\": 3 }] }]\n}",
+        "options": {}
+      },
+      "id": "create-retention-deal",
+      "name": "Create Retention Deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2400,
+        304
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/automation/v4/sequences/enrollments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"contactId\": \"{{ $json.hubspot_contact_id }}\",\n  \"sequenceId\": \"{{ $env.CRITICAL_RETENTION_SEQUENCE_ID }}\",\n  \"startingStepOrder\": 0\n}",
+        "options": {}
+      },
+      "id": "enroll-critical-sequence",
+      "name": "Enroll Critical Retention Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        304
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEETS_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Churn Interventions",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $now.toISO() }}",
+            "contact_id": "={{ $json.contact_id }}",
+            "contact_name": "={{ $json.contact_name }}",
+            "health_score": "={{ $json.health_score }}",
+            "risk_tier": "={{ $json.risk_tier }}",
+            "plan_tier": "={{ $json.plan_tier }}",
+            "mrr": "={{ $json.mrr }}",
+            "days_until_renewal": "={{ $json.days_until_renewal }}",
+            "intervention_type": "critical",
+            "days_since_login": "={{ $json.days_since_login }}",
+            "itineraries_30d": "={{ $json.itineraries_created_30d }}",
+            "slack_sent": "true",
+            "deal_created": "true"
+          },
+          "matchingColumns": []
+        },
+        "options": {}
+      },
+      "id": "log-to-sheets",
+      "name": "Log Intervention to Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2880,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "text": "=🚨 *Escalated to Critical: {{ $node['Route by Risk Tier'].json.contact_name }}*\n- Original At-Risk intervention failed to re-engage after 5 days\n- Health Score: {{ $node['Route by Risk Tier'].json.health_score }}/100\n- HubSpot: https://app.hubspot.com/contacts/{{ $env.HUBSPOT_PORTAL_ID }}/contact/{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}\n*Escalating to critical intervention path.*",
+        "otherOptions": {}
+      },
+      "id": "escalation-slack-alert",
+      "name": "Escalation Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        3840,
+        208
+      ],
+      "webhookId": "59c06f92-3066-4f90-abfe-545119208475"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tasks",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"hs_task_subject\": \"ESCALATED — Failed Re-engagement: {{ $node['Route by Risk Tier'].json.contact_name }} — Score {{ $node['Route by Risk Tier'].json.health_score }}\",\n    \"hs_task_body\": \"At-risk intervention ran for 5 days with no re-engagement. Escalating to critical path. MRR: ${{ $node['Route by Risk Tier'].json.mrr }}. Renewal: {{ $node['Route by Risk Tier'].json.days_until_renewal }} days. Immediate executive outreach recommended.\",\n    \"hs_task_priority\": \"HIGH\",\n    \"hs_task_type\": \"CALL\",\n    \"hs_timestamp\": \"{{ $now.plus({days: 1}).toISO() }}\"\n  },\n  \"associations\": [{ \"to\": { \"id\": \"{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}\" }, \"types\": [{ \"associationCategory\": \"HUBSPOT_DEFINED\", \"associationTypeId\": 204 }] }]\n}",
+        "options": {}
+      },
+      "id": "escalation-critical-task",
+      "name": "Escalated Critical Task",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4080,
+        208
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"dealname\": \"Retention (Escalated) — {{ $node['Route by Risk Tier'].json.contact_name }} — {{ $node['Route by Risk Tier'].json.renewal_date }}\",\n    \"pipeline\": \"{{ $env.RETENTION_PIPELINE_ID }}\",\n    \"dealstage\": \"{{ $env.RETENTION_STAGE_IDENTIFIED }}\",\n    \"amount\": \"{{ $node['Route by Risk Tier'].json.mrr * 12 }}\",\n    \"closedate\": \"{{ $node['Route by Risk Tier'].json.renewal_date }}\",\n    \"deal_type\": \"RENEWAL\",\n    \"churn_risk_score\": \"{{ $node['Route by Risk Tier'].json.health_score }}\"\n  },\n  \"associations\": [{ \"to\": { \"id\": \"{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}\" }, \"types\": [{ \"associationCategory\": \"HUBSPOT_DEFINED\", \"associationTypeId\": 3 }] }]\n}",
+        "options": {}
+      },
+      "id": "escalation-deal",
+      "name": "Escalated Retention Deal",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4320,
+        208
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/automation/v4/sequences/enrollments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"contactId\": \"{{ $node['Route by Risk Tier'].json.hubspot_contact_id }}\",\n  \"sequenceId\": \"{{ $env.CRITICAL_RETENTION_SEQUENCE_ID }}\",\n  \"startingStepOrder\": 0\n}",
+        "options": {}
+      },
+      "id": "escalation-critical-sequence",
+      "name": "Enroll Escalated Critical Sequence",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4560,
+        208
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 30000
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEETS_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Churn Interventions",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $now.toISO() }}",
+            "contact_id": "={{ $node['Route by Risk Tier'].json.contact_id }}",
+            "contact_name": "={{ $node['Route by Risk Tier'].json.contact_name }}",
+            "health_score": "={{ $node['Route by Risk Tier'].json.health_score }}",
+            "risk_tier": "escalated_critical",
+            "plan_tier": "={{ $node['Route by Risk Tier'].json.plan_tier }}",
+            "mrr": "={{ $node['Route by Risk Tier'].json.mrr }}",
+            "days_until_renewal": "={{ $node['Route by Risk Tier'].json.days_until_renewal }}",
+            "intervention_type": "escalated_from_at_risk",
+            "days_since_login": "={{ $node['Route by Risk Tier'].json.days_since_login }}",
+            "itineraries_30d": "={{ $node['Route by Risk Tier'].json.itineraries_created_30d }}",
+            "slack_sent": "true",
+            "deal_created": "true"
+          },
+          "matchingColumns": []
+        },
+        "options": {}
+      },
+      "id": "escalation-log-sheets",
+      "name": "Log Escalation to Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        4800,
+        208
+      ]
+    }
+  ],
+  "connections": {
+    "Daily 7AM UTC Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch Active Subscriptions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Active Subscriptions": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Subscriptions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Subscriptions": {
+      "main": [
+        [
+          {
+            "node": "Fetch Product Activity",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Fetch Product Activity": {
+      "main": [
+        [
+          {
+            "node": "Fetch Support Tickets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Support Tickets": {
+      "main": [
+        [
+          {
+            "node": "Calculate Health Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Health Score": {
+      "main": [
+        [
+          {
+            "node": "Upsert Health Score to HubSpot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Health Score to HubSpot": {
+      "main": [
+        [
+          {
+            "node": "Route by Risk Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Risk Tier": {
+      "main": [
+        [
+          {
+            "node": "Healthy - No Action",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Suppression Flag",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack Critical Churn Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Check Suppression Flag": {
+      "main": [
+        [
+          {
+            "node": "Already Under Intervention?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already Under Intervention?": {
+      "main": [
+        [
+          {
+            "node": "Already Active - Stop",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create At-Risk HubSpot Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create At-Risk HubSpot Task": {
+      "main": [
+        [
+          {
+            "node": "Enroll At-Risk Email Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enroll At-Risk Email Sequence": {
+      "main": [
+        [
+          {
+            "node": "Set Suppression Flag",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Suppression Flag": {
+      "main": [
+        [
+          {
+            "node": "Wait 5 Days",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait 5 Days": {
+      "main": [
+        [
+          {
+            "node": "Re-check Engagement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-check Engagement": {
+      "main": [
+        [
+          {
+            "node": "Re-engaged?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-engaged?": {
+      "main": [
+        [
+          {
+            "node": "Clear Suppression - Recovering",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Escalation Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clear Suppression - Recovering": {
+      "main": [
+        [
+          {
+            "node": "Update Risk Tier Recovering",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Critical Churn Alert": {
+      "main": [
+        [
+          {
+            "node": "Create Critical HubSpot Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Critical HubSpot Task": {
+      "main": [
+        [
+          {
+            "node": "Create Retention Deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Retention Deal": {
+      "main": [
+        [
+          {
+            "node": "Enroll Critical Retention Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enroll Critical Retention Sequence": {
+      "main": [
+        [
+          {
+            "node": "Log Intervention to Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalation Slack Alert": {
+      "main": [
+        [
+          {
+            "node": "Escalated Critical Task",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalated Critical Task": {
+      "main": [
+        [
+          {
+            "node": "Escalated Retention Deal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escalated Retention Deal": {
+      "main": [
+        [
+          {
+            "node": "Enroll Escalated Critical Sequence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enroll Escalated Critical Sequence": {
+      "main": [
+        [
+          {
+            "node": "Log Escalation to Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "instanceId": "3e4912fef641284d170751e8ec0cc4d283c69016a6a3ffb98d665ad5582803e9"
+  }
+}
