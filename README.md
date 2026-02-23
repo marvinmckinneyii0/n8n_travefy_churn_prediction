@@ -73,4 +73,4 @@ You will need to configure the following credentials in n8n:
 
 ---
 
-**Would you like me to add a section explaining how to customize the "Health Score" math if your business goals change?**
+
