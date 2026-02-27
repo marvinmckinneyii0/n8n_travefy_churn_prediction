@@ -1,8 +1,4 @@
-A good `README.md` makes your GitHub repository look professional and ensures that if you (or a teammate) ever need to redeploy this workflow, you know exactly how to set it up.
 
-You can create a new file in your repo named **README.md** and paste the following content:
-
----
 
 # 📊 n8n Workflow: Customer Health & Churn Risk Engine
 
