@@ -4,7 +4,7 @@
 
 This repository contains an automated n8n workflow designed to monitor customer activity, calculate a dynamic **Health Score**, and trigger retention plays in HubSpot and Slack.
 
-## 🚀 Overview
+## Overview
 
 The workflow runs daily at **7:00 AM UTC**. It fetches active subscriptions, analyzes product usage data (logins, itineraries, client shares), and checks for open support tickets to determine a risk tier for every customer.
 
@@ -20,7 +20,7 @@ The health score starts at **100** and decreases based on the following weights:
 
 ---
 
-## 🛠 Setup & Requirements
+## Setup & Requirements
 
 ### Environment Variables
 
@@ -46,7 +46,7 @@ You will need to configure the following credentials in n8n:
 
 ---
 
-## 🔄 Workflow Logic Flow
+## Workflow Logic Flow
 
 1. **Fetch:** Pulls all active subscriptions.
 2. **Analyze:** Queries product activity and HubSpot tickets for each user.
@@ -60,7 +60,7 @@ You will need to configure the following credentials in n8n:
 
 ---
 
-## 📥 How to Import
+## How to Import
 
 1. Copy the content of `customer-health-score.json`.
 2. Open a new workflow in n8n.
